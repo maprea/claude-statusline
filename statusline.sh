@@ -16,7 +16,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DISPLAY_SCRIPT="${SCRIPT_DIR}/statusline_display.sh"
-CACHE_FILE="${HOME}/.claude/statusline/.last_metrics.json"
+# Cache lives alongside the installed scripts, so it follows whatever config
+# directory the status line was installed into (see setup.sh --config-dir).
+CACHE_FILE="${SCRIPT_DIR}/.last_metrics.json"
 
 main() {
     local stdin_json

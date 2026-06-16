@@ -5,15 +5,35 @@
 # Installs the status line scripts and configures Claude Code.
 #
 # Usage:
-#   ./setup.sh              # Full install
-#   ./setup.sh --uninstall  # Remove everything
+#   ./setup.sh                              # Full install into ~/.claude
+#   ./setup.sh --config-dir <path>          # Install into a custom config dir
+#   ./setup.sh --refresh-interval <seconds> # Set native refresh interval
+#   ./setup.sh --uninstall                  # Remove everything
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-INSTALL_DIR="${HOME}/.claude/statusline"
-CLAUDE_DIR="${HOME}/.claude"
-SETTINGS_FILE="${CLAUDE_DIR}/settings.json"
+
+# Defaults — overridable via flags. Derived paths are (re)computed in resolve_paths()
+# after argument parsing, since --config-dir changes them.
+CONFIG_DIR="${HOME}/.claude"
+REFRESH_INTERVAL=5
+INSTALL_DIR=""
+CLAUDE_DIR=""
+SETTINGS_FILE=""
+
+# Compute install paths from CONFIG_DIR. Called after arg parsing.
+resolve_paths() {
+    # Expand a leading ~ if the path was passed literally (e.g. quoted).
+    case "$CONFIG_DIR" in
+        "~") CONFIG_DIR="${HOME}" ;;
+        "~/"*) CONFIG_DIR="${HOME}/${CONFIG_DIR#\~/}" ;;
+    esac
+
+    INSTALL_DIR="${CONFIG_DIR}/statusline"
+    CLAUDE_DIR="${CONFIG_DIR}"
+    SETTINGS_FILE="${CLAUDE_DIR}/settings.json"
+}
 
 # Color codes for output
 RED='\033[0;31m'
@@ -47,10 +67,6 @@ check_dependencies() {
 
     if ! command -v jq &>/dev/null; then
         missing+=("jq")
-    fi
-
-    if ! command -v bc &>/dev/null; then
-        missing+=("bc")
     fi
 
     if (( ${#missing[@]} > 0 )); then
@@ -127,13 +143,31 @@ configure_claude() {
         # Update settings with statusLine
         local temp_file
         temp_file=$(mktemp)
-        jq --arg cmd "${INSTALL_DIR}/statusline.sh" \
-           '.statusLine = {"type": "command", "command": $cmd}' \
-           "$SETTINGS_FILE" > "$temp_file"
+        if [[ "$REFRESH_INTERVAL" -gt 0 ]]; then
+            jq --arg cmd "${INSTALL_DIR}/statusline.sh" \
+               --argjson ri "$REFRESH_INTERVAL" \
+               '.statusLine = {"type": "command", "command": $cmd, "refreshInterval": $ri}' \
+               "$SETTINGS_FILE" > "$temp_file"
+        else
+            jq --arg cmd "${INSTALL_DIR}/statusline.sh" \
+               '.statusLine = {"type": "command", "command": $cmd}' \
+               "$SETTINGS_FILE" > "$temp_file"
+        fi
         mv "$temp_file" "$SETTINGS_FILE"
     else
         # Create new settings file
-        cat > "$SETTINGS_FILE" << EOF
+        if [[ "$REFRESH_INTERVAL" -gt 0 ]]; then
+            cat > "$SETTINGS_FILE" << EOF
+{
+  "statusLine": {
+    "type": "command",
+    "command": "${INSTALL_DIR}/statusline.sh",
+    "refreshInterval": ${REFRESH_INTERVAL}
+  }
+}
+EOF
+        else
+            cat > "$SETTINGS_FILE" << EOF
 {
   "statusLine": {
     "type": "command",
@@ -141,6 +175,7 @@ configure_claude() {
   }
 }
 EOF
+        fi
     fi
 
     success "Claude Code settings updated"
@@ -199,12 +234,17 @@ Claude Code Status Line - Setup Script
 Usage: $0 [OPTIONS]
 
 Options:
-  --help, -h      Show this help message
-  --uninstall     Remove all installed files and services
+  --help, -h                  Show this help message
+  --config-dir <path>         Claude config directory to install into
+                              (default: ~/.claude). Honored by --uninstall too.
+  --refresh-interval <secs>   Re-run the status line every N seconds for live
+                              updates (default: 5). Use 0 or "none" for
+                              event-driven updates only.
+  --uninstall                 Remove all installed files and services
 
 Installation steps:
-  1. Check dependencies (jq, bc)
-  2. Copy scripts to ~/.claude/statusline/
+  1. Check dependencies (jq)
+  2. Copy scripts to <config-dir>/statusline/
   3. Configure Claude Code settings.json
 
 After installation:
@@ -214,6 +254,8 @@ EOF
 }
 
 main() {
+    local do_uninstall="no"
+
     # Parse arguments
     while [[ $# -gt 0 ]]; do
         case "$1" in
@@ -222,8 +264,24 @@ main() {
                 exit 0
                 ;;
             --uninstall)
-                uninstall
-                exit 0
+                do_uninstall="yes"
+                shift
+                ;;
+            --config-dir)
+                CONFIG_DIR="${2:?--config-dir requires a path}"
+                shift 2
+                ;;
+            --config-dir=*)
+                CONFIG_DIR="${1#*=}"
+                shift
+                ;;
+            --refresh-interval)
+                REFRESH_INTERVAL="${2:?--refresh-interval requires a value}"
+                shift 2
+                ;;
+            --refresh-interval=*)
+                REFRESH_INTERVAL="${1#*=}"
+                shift
                 ;;
             *)
                 error "Unknown option: $1"
@@ -232,6 +290,21 @@ main() {
                 ;;
         esac
     done
+
+    # Normalize refresh interval: "none" -> 0, validate it's a non-negative integer.
+    [[ "$REFRESH_INTERVAL" == "none" ]] && REFRESH_INTERVAL=0
+    if ! [[ "$REFRESH_INTERVAL" =~ ^[0-9]+$ ]]; then
+        error "Invalid --refresh-interval: '$REFRESH_INTERVAL' (expected a non-negative integer or 'none')"
+        exit 1
+    fi
+
+    # Resolve install paths from CONFIG_DIR now that flags are parsed.
+    resolve_paths
+
+    if [[ "$do_uninstall" == "yes" ]]; then
+        uninstall
+        exit 0
+    fi
 
     echo ""
     echo "╔══════════════════════════════════════════════════════════════════╗"
@@ -257,7 +330,17 @@ main() {
     echo ""
     success "Status line installed successfully!"
     echo ""
+    info "Installed to: ${INSTALL_DIR}"
+    if [[ "$REFRESH_INTERVAL" -gt 0 ]]; then
+        info "Live refresh: every ${REFRESH_INTERVAL}s (refreshInterval in settings.json)"
+    else
+        info "Live refresh: disabled (event-driven updates only)"
+    fi
+    echo ""
     info "Restart Claude Code to see the status line"
+    echo ""
+    warn "If the status line disappears while hints/spinner tips are showing,"
+    warn "set \"spinnerTipsEnabled\": false in ${SETTINGS_FILE} (optional)."
     echo ""
 }
 

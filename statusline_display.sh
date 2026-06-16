@@ -66,26 +66,19 @@ read_stdin_json() {
     cat
 }
 
-# Safe jq with fallback
-jq_safe() {
-    local json="$1"
-    local query="$2"
-    local default="${3:-}"
-    echo "$json" | jq -r "$query // \"$default\"" 2>/dev/null || echo "$default"
-}
-
-# Format number with K/M suffix
+# Format number with K/M suffix (pure bash integer math, one decimal place —
+# no external `bc`/`awk` dependency). Truncates like the previous bc version.
 format_tokens() {
     local n="$1"
     if [[ -z "$n" || "$n" == "null" ]]; then
         echo "0"
         return
     fi
-    
+
     if (( n >= 1000000 )); then
-        printf "%.1fM" "$(echo "scale=1; $n / 1000000" | bc)"
+        printf "%d.%dM" $(( n / 1000000 )) $(( (n % 1000000) / 100000 ))
     elif (( n >= 1000 )); then
-        printf "%.1fK" "$(echo "scale=1; $n / 1000" | bc)"
+        printf "%d.%dK" $(( n / 1000 )) $(( (n % 1000) / 100 ))
     else
         echo "$n"
     fi
@@ -172,7 +165,7 @@ format_time_remaining() {
     local hours=$(( seconds / 3600 ))
     local mins=$(( (seconds % 3600) / 60 ))
     
-    if (( hours > 24 )); then
+    if (( hours >= 24 )); then
         local days=$(( hours / 24 ))
         hours=$(( hours % 24 ))
         echo "${days}d${hours}h"
@@ -212,12 +205,37 @@ main() {
     # ========================================================================
     # Extract data from Claude Code's stdin
     # ========================================================================
-    
-    # Model
-    local model_id model_name
-    model_id=$(jq_safe "$stdin_json" '.model.id' 'unknown')
-    model_name=$(jq_safe "$stdin_json" '.model.display_name' '')
-    
+    #
+    # All fields are pulled in a single jq invocation rather than one subprocess
+    # per field — this script runs on a timer, so process spawns add up.
+    # Fields are joined with a unit separator (0x1f): unlike tab/space, it is not
+    # an IFS whitespace char, so `read` preserves empty fields instead of
+    # collapsing consecutive delimiters. Empty/missing values come back as empty
+    # strings and are normalized below; the trailing "x" sentinel guards against
+    # `read` dropping a trailing empty field.
+    local model_id model_name session_input session_output context_pct
+    local window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name
+    IFS=$'\x1f' read -r model_id model_name session_input session_output context_pct \
+        window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name _ < <(
+        echo "$stdin_json" | jq -r '
+            [
+                (.model.id // "unknown"),
+                (.model.display_name // ""),
+                (.context_window.total_input_tokens // 0),
+                (.context_window.total_output_tokens // 0),
+                (.context_window.used_percentage // 0),
+                (.rate_limits.five_hour.used_percentage // ""),
+                (.rate_limits.five_hour.resets_at // ""),
+                (.rate_limits.seven_day.used_percentage // ""),
+                (.rate_limits.seven_day.resets_at // ""),
+                (.effort_level // ""),
+                (.cwd // ""),
+                "x"
+            ] | map(tostring) | join("\u001f")
+        ' 2>/dev/null
+    ) || true   # read returns non-zero on EOF (empty/malformed input); the
+                # field defaults below handle that case, so don't let set -e abort.
+
     # Use short model name
     if [[ -n "$model_name" && "$model_name" != "null" ]]; then
         model_display="$model_name"
@@ -230,35 +248,21 @@ main() {
             *) model_display="${model_id:-?}" ;;
         esac
     fi
-    
-    # Session tokens from Claude Code's context_window
-    local session_input session_output session_total
-    session_input=$(jq_safe "$stdin_json" '.context_window.total_input_tokens' '0')
-    session_output=$(jq_safe "$stdin_json" '.context_window.total_output_tokens' '0')
-    
-    # Handle null/empty values
-    [[ "$session_input" == "null" ]] && session_input=0
-    [[ "$session_output" == "null" ]] && session_output=0
-    
+
+    # Session tokens — normalize empties to 0
+    local session_total
+    [[ -z "$session_input" || "$session_input" == "null" ]] && session_input=0
+    [[ -z "$session_output" || "$session_output" == "null" ]] && session_output=0
     session_total=$(( session_input + session_output ))
-    
+
     # Context window usage
-    local context_pct
-    context_pct=$(jq_safe "$stdin_json" '.context_window.used_percentage' '0')
-    [[ "$context_pct" == "null" ]] && context_pct=0
-    
+    [[ -z "$context_pct" || "$context_pct" == "null" ]] && context_pct=0
+
     # ========================================================================
     # Rate limits from Claude Code's stdin (authoritative server-side data)
     # ========================================================================
 
-    local window_pct window_reset_ts window_active
-    local weekly_pct weekly_reset_ts
-
-    # Read directly from stdin JSON — no estimation needed
-    window_pct=$(jq_safe "$stdin_json" '.rate_limits.five_hour.used_percentage' '')
-    window_reset_ts=$(jq_safe "$stdin_json" '.rate_limits.five_hour.resets_at' '')
-    weekly_pct=$(jq_safe "$stdin_json" '.rate_limits.seven_day.used_percentage' '')
-    weekly_reset_ts=$(jq_safe "$stdin_json" '.rate_limits.seven_day.resets_at' '')
+    local window_active
 
     # Get current time once for all calculations
     local now_ts
@@ -293,9 +297,7 @@ main() {
     local context_pct_int
     context_pct_int=${context_pct%%.*}
 
-    # Effort level
-    local effort_level
-    effort_level=$(jq_safe "$stdin_json" '.effort_level' '')
+    # Effort level (extracted above; default to medium when absent)
     if [[ -z "$effort_level" || "$effort_level" == "null" ]]; then
         effort_level="medium"
     fi
@@ -306,9 +308,7 @@ main() {
     
     local output=""
     
-    # 1. Model + Project
-    local cwd_name
-    cwd_name=$(jq_safe "$stdin_json" '.cwd' '')
+    # 1. Model + Project (cwd extracted above; reduce to the folder name)
     if [[ -n "$cwd_name" && "$cwd_name" != "null" ]]; then
         cwd_name="${cwd_name##*/}"
     else

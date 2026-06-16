@@ -37,17 +37,16 @@ Rate limit percentages (`five_hour`, `seven_day`) come directly from Claude Code
 ### Prerequisites
 
 - **jq** — JSON processor
-- **bc** — calculator (for token formatting)
 
 ```bash
 # macOS
-brew install jq bc
+brew install jq
 
 # Ubuntu/Debian
-sudo apt-get install jq bc
+sudo apt-get install jq
 
 # Fedora/RHEL
-sudo dnf install jq bc
+sudo dnf install jq
 ```
 
 ### Quick Install
@@ -57,9 +56,23 @@ git clone <repo-url> && cd claude-statusline
 ./setup.sh
 ```
 
+The installer defaults to `~/.claude`, writes a native refresh interval of 5 seconds, and prints any post-install notes.
+
+**Options:**
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--config-dir <path>` | `~/.claude` | Claude config directory to install into. Honored by `--uninstall` too. |
+| `--refresh-interval <secs>` | `5` | Re-run the status line every N seconds for live updates. Use `0` or `none` for event-driven updates only. |
+
+```bash
+# Install into a custom config directory with a 10s refresh
+./setup.sh --config-dir ~/.config/claude --refresh-interval 10
+```
+
 ### Manual Install
 
-1. Copy scripts:
+1. Copy scripts (swap `~/.claude` for your config dir if different):
    ```bash
    mkdir -p ~/.claude/statusline
    cp statusline.sh statusline_display.sh ~/.claude/statusline/
@@ -71,7 +84,8 @@ git clone <repo-url> && cd claude-statusline
    {
      "statusLine": {
        "type": "command",
-       "command": "~/.claude/statusline/statusline.sh"
+       "command": "~/.claude/statusline/statusline.sh",
+       "refreshInterval": 5
      }
    }
    ```
@@ -96,7 +110,10 @@ Read from `context_window.used_percentage` — how much of the model's context w
 Read from `effort_level` in stdin JSON. Falls back to "medium" if not available.
 
 ### Cold Start Metrics
-When Claude Code starts a new session, the status line automatically caches the last received rate limits and effort level to `~/.claude/statusline/.last_metrics.json`. When Claude Code hasn't received new data yet (before the first API response), the display merges the cached values into the output, so you see the previous session's metrics instead of 0%/(inactive). Once the first API response arrives with current rate limit data, that takes precedence and the cache is updated.
+When Claude Code starts a new session, the status line automatically caches the last received rate limits and effort level to `.last_metrics.json` alongside the installed scripts (e.g. `~/.claude/statusline/.last_metrics.json`, or inside your `--config-dir`). When Claude Code hasn't received new data yet (before the first API response), the display merges the cached values into the output, so you see the previous session's metrics instead of 0%/(inactive). Once the first API response arrives with current rate limit data, that takes precedence and the cache is updated.
+
+### Live Refresh
+By default Claude Code only re-runs the status line on events (new assistant messages, `/compact`, permission changes, etc.). During long idle/tool runs the time-based fields (5h/wk countdowns) would otherwise go stale. The installer sets `refreshInterval` (in **seconds**, default `5`) in the `statusLine` config, which Claude Code re-runs on a timer in addition to event updates. This is the official native mechanism — there is no `persistOnToolUse` setting. Set `--refresh-interval 0` (or `none`) at install time to keep updates event-driven only.
 
 ## Customization
 
@@ -128,6 +145,7 @@ render_progress_bar "$window_pct" 8
 1. Accept workspace trust dialog when Claude Code prompts
 2. Check permissions: `chmod +x ~/.claude/statusline/*.sh`
 3. Test: `echo '{}' | ~/.claude/statusline/statusline.sh`
+4. Confirm `jq` is installed: `command -v jq`
 
 ### 0% / (inactive) for rate limits
 Before the first API response in a session, the display shows cached metrics from the last session. After Claude Code receives its first response, current rate limits appear. If you want to clear the cache, delete `~/.claude/statusline/.last_metrics.json`.
@@ -135,10 +153,24 @@ Before the first API response in a session, the display shows cached metrics fro
 ### Percentages differ slightly from web UI
 Both should match exactly since they use the same server-side data. Small timing differences are possible since the status line reads the data at a slightly different moment.
 
+### Status line disappears when hints are on
+Claude Code's spinner tips/hints can hide the custom status line while they're showing. If you hit this, disable them by setting `spinnerTipsEnabled` to `false` at the top level of your `settings.json`:
+```json
+{
+  "spinnerTipsEnabled": false
+}
+```
+The installer leaves this setting untouched — change it only if you actually see the conflict.
+
 ## Uninstallation
 
 ```bash
 ./setup.sh --uninstall
+```
+
+If you installed into a custom config directory, pass the same flag so uninstall targets it:
+```bash
+./setup.sh --uninstall --config-dir ~/.config/claude
 ```
 
 Or manually:
