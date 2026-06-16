@@ -8,6 +8,7 @@
 #   ./setup.sh                              # Full install into ~/.claude
 #   ./setup.sh --config-dir <path>          # Install into a custom config dir
 #   ./setup.sh --refresh-interval <seconds> # Set native refresh interval
+#   ./setup.sh --branch-max-len <n>         # Max git branch length before truncation
 #   ./setup.sh --uninstall                  # Remove everything
 
 set -euo pipefail
@@ -18,6 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # after argument parsing, since --config-dir changes them.
 CONFIG_DIR="${HOME}/.claude"
 REFRESH_INTERVAL=5
+BRANCH_MAX_LEN=8
 INSTALL_DIR=""
 CLAUDE_DIR=""
 SETTINGS_FILE=""
@@ -119,6 +121,15 @@ configure_claude() {
     # Create settings directory if it doesn't exist
     mkdir -p "$CLAUDE_DIR"
 
+    # Build the statusLine command. The branch-length limit is passed to the
+    # display script via an env var prefix, added only when it differs from the
+    # default so default installs stay clean. The var propagates through
+    # statusline.sh to the display script (child processes inherit the environment).
+    local cmd="${INSTALL_DIR}/statusline.sh"
+    if [[ "$BRANCH_MAX_LEN" != "8" ]]; then
+        cmd="CLAUDE_STATUSLINE_BRANCH_MAX_LEN=${BRANCH_MAX_LEN} ${cmd}"
+    fi
+
     # Create or update settings.json
     if [[ -f "$SETTINGS_FILE" ]]; then
         # Backup existing settings
@@ -144,12 +155,12 @@ configure_claude() {
         local temp_file
         temp_file=$(mktemp)
         if [[ "$REFRESH_INTERVAL" -gt 0 ]]; then
-            jq --arg cmd "${INSTALL_DIR}/statusline.sh" \
+            jq --arg cmd "${cmd}" \
                --argjson ri "$REFRESH_INTERVAL" \
                '.statusLine = {"type": "command", "command": $cmd, "refreshInterval": $ri}' \
                "$SETTINGS_FILE" > "$temp_file"
         else
-            jq --arg cmd "${INSTALL_DIR}/statusline.sh" \
+            jq --arg cmd "${cmd}" \
                '.statusLine = {"type": "command", "command": $cmd}' \
                "$SETTINGS_FILE" > "$temp_file"
         fi
@@ -161,7 +172,7 @@ configure_claude() {
 {
   "statusLine": {
     "type": "command",
-    "command": "${INSTALL_DIR}/statusline.sh",
+    "command": "${cmd}",
     "refreshInterval": ${REFRESH_INTERVAL}
   }
 }
@@ -171,7 +182,7 @@ EOF
 {
   "statusLine": {
     "type": "command",
-    "command": "${INSTALL_DIR}/statusline.sh"
+    "command": "${cmd}"
   }
 }
 EOF
@@ -240,6 +251,8 @@ Options:
   --refresh-interval <secs>   Re-run the status line every N seconds for live
                               updates (default: 5). Use 0 or "none" for
                               event-driven updates only.
+  --branch-max-len <n>        Max git branch length before truncation with "…"
+                              (default: 8). Use 0 to disable truncation.
   --uninstall                 Remove all installed files and services
 
 Installation steps:
@@ -283,6 +296,14 @@ main() {
                 REFRESH_INTERVAL="${1#*=}"
                 shift
                 ;;
+            --branch-max-len)
+                BRANCH_MAX_LEN="${2:?--branch-max-len requires a value}"
+                shift 2
+                ;;
+            --branch-max-len=*)
+                BRANCH_MAX_LEN="${1#*=}"
+                shift
+                ;;
             *)
                 error "Unknown option: $1"
                 show_help
@@ -295,6 +316,12 @@ main() {
     [[ "$REFRESH_INTERVAL" == "none" ]] && REFRESH_INTERVAL=0
     if ! [[ "$REFRESH_INTERVAL" =~ ^[0-9]+$ ]]; then
         error "Invalid --refresh-interval: '$REFRESH_INTERVAL' (expected a non-negative integer or 'none')"
+        exit 1
+    fi
+
+    # Validate branch length: non-negative integer (0 disables truncation).
+    if ! [[ "$BRANCH_MAX_LEN" =~ ^[0-9]+$ ]]; then
+        error "Invalid --branch-max-len: '$BRANCH_MAX_LEN' (expected a non-negative integer)"
         exit 1
     fi
 
@@ -336,11 +363,13 @@ main() {
     else
         info "Live refresh: disabled (event-driven updates only)"
     fi
+    if [[ "$BRANCH_MAX_LEN" -gt 0 ]]; then
+        info "Git branch: truncated to ${BRANCH_MAX_LEN} chars"
+    else
+        info "Git branch: shown in full (no truncation)"
+    fi
     echo ""
     info "Restart Claude Code to see the status line"
-    echo ""
-    warn "If the status line disappears while hints/spinner tips are showing,"
-    warn "set \"spinnerTipsEnabled\": false in ${SETTINGS_FILE} (optional)."
     echo ""
 }
 

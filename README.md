@@ -11,6 +11,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 |---------|-------------|
 | **Current Model** | Active Claude model (Opus, Sonnet, Haiku) |
 | **Project Folder** | Current working directory name |
+| **Git Branch** | Current branch (⎇), hidden outside a repo, length configurable |
 | **Session Tokens** | Input (↓), Output (↑), and Total (Σ) for current session |
 | **5hr Window** | Progress bar + percentage + time to reset (relative and absolute) |
 | **Weekly Quota** | Percentage + time to reset (relative and absolute) |
@@ -21,7 +22,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 ## Screenshot
 
 ```
-[Opus] 📁 claude-statusline │ ↓0·↑0·Σ0 │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15% │ H
+[Opus] 📁 claude-statusline ⎇ main │ ↓0·↑0·Σ0 │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15% │ H
 ```
 
 ## Architecture
@@ -64,6 +65,7 @@ The installer defaults to `~/.claude`, writes a native refresh interval of 5 sec
 |------|---------|-------------|
 | `--config-dir <path>` | `~/.claude` | Claude config directory to install into. Honored by `--uninstall` too. |
 | `--refresh-interval <secs>` | `5` | Re-run the status line every N seconds for live updates. Use `0` or `none` for event-driven updates only. |
+| `--branch-max-len <n>` | `8` | Max git branch length before truncation with `…`. Use `0` to disable truncation. |
 
 ```bash
 # Install into a custom config directory with a 10s refresh
@@ -96,6 +98,11 @@ The installer defaults to `~/.claude`, writes a native refresh interval of 5 sec
 
 ### Project Folder
 Displays the current working directory name, sourced from `cwd` in Claude Code's stdin JSON.
+
+### Git Branch
+Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden.
+
+Long branch names are truncated with `…`. The limit defaults to **8** characters and is configurable at install time with `setup.sh --branch-max-len <n>` (use `0` to disable truncation). Under the hood the value is passed to the display script via the `CLAUDE_STATUSLINE_BRANCH_MAX_LEN` environment variable in the `statusLine` command, which you can also override at runtime.
 
 ### Session Tokens
 Comes from `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON. Real-time and accurate.
@@ -152,15 +159,6 @@ Before the first API response in a session, the display shows cached metrics fro
 
 ### Percentages differ slightly from web UI
 Both should match exactly since they use the same server-side data. Small timing differences are possible since the status line reads the data at a slightly different moment.
-
-### Status line disappears when hints are on
-Claude Code's spinner tips/hints can hide the custom status line while they're showing. If you hit this, disable them by setting `spinnerTipsEnabled` to `false` at the top level of your `settings.json`:
-```json
-{
-  "spinnerTipsEnabled": false
-}
-```
-The installer leaves this setting untouched — change it only if you actually see the conflict.
 
 ## Uninstallation
 

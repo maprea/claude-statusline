@@ -6,6 +6,7 @@
 #
 # Features:
 # - Current model
+# - Project folder + git branch
 # - Session tokens (input/output/total)
 # - 5hr window progress bar + percentage + time to reset
 # - Weekly quota percentage + time to reset
@@ -308,14 +309,36 @@ main() {
     
     local output=""
     
-    # 1. Model + Project (cwd extracted above; reduce to the folder name)
-    if [[ -n "$cwd_name" && "$cwd_name" != "null" ]]; then
-        cwd_name="${cwd_name##*/}"
-    else
-        cwd_name="$(basename "$PWD")"
+    # 1. Model + Project + git branch (cwd extracted above)
+    # Keep the full cwd path to detect the git branch, then reduce to the folder name.
+    local cwd_path="$cwd_name"
+    if [[ -z "$cwd_path" || "$cwd_path" == "null" ]]; then
+        cwd_path="$PWD"
     fi
+    cwd_name="${cwd_path##*/}"
+
+    # Detect the git branch for the working directory. A single git call handles
+    # subdirs, worktrees, and detached HEAD (returns "HEAD" -> fall back to short
+    # SHA). Outside a repo / git missing -> empty -> the segment is omitted.
+    local git_branch=""
+    git_branch=$(git -C "$cwd_path" rev-parse --abbrev-ref HEAD 2>/dev/null) || true
+    if [[ "$git_branch" == "HEAD" ]]; then
+        git_branch=$(git -C "$cwd_path" rev-parse --short HEAD 2>/dev/null) || true
+    fi
+    # Truncate overly long branch names. The limit is set at install time via the
+    # CLAUDE_STATUSLINE_BRANCH_MAX_LEN env var (see setup.sh --branch-max-len);
+    # defaults to 8 when unset, 0 disables truncation. Guard against a bad value.
+    local branch_max_len="${CLAUDE_STATUSLINE_BRANCH_MAX_LEN:-8}"
+    [[ "$branch_max_len" =~ ^[0-9]+$ ]] || branch_max_len=8
+    if (( branch_max_len > 0 && ${#git_branch} > branch_max_len )); then
+        git_branch="${git_branch:0:branch_max_len-1}…"
+    fi
+
     output+="${FG_CYAN}${BOLD}[${model_display}]${RST}"
     output+=" ${FG_GRAY}📁 ${cwd_name}${RST}"
+    if [[ -n "$git_branch" ]]; then
+        output+=" ${FG_MAGENTA}⎇ ${git_branch}${RST}"
+    fi
     output+=" ${SEP} "
 
     # 2. Session tokens (input/output/total)
