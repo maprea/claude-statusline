@@ -11,13 +11,14 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 |---------|-------------|
 | **Current Model** | Active Claude model (Opus, Sonnet, Haiku) |
 | **Project Folder** | Current working directory name |
-| **Git Branch** | Current branch (⎇), hidden outside a repo, responsive truncation |
+| **Git Branch** | Current branch (⎇), hidden outside a repo |
 | **Session Tokens** | Input (↓), Output (↑), and Total (Σ) for current session |
 | **5hr Window** | Progress bar + percentage + time to reset (relative and absolute) |
 | **Weekly Quota** | Percentage + time to reset (relative and absolute) |
 | **Context Window** | Context usage percentage |
 | **Effort Level** | Thinking effort (L/M/H/⚡) |
-| **Responsive Layout** | Adapts to terminal width — truncates the branch, hides the 5h bar, then stacks segments onto multiple lines as the window narrows |
+| **Responsive Layout** | When the line is wider than the terminal, segments stack onto multiple lines |
+| **Configurable Model Color** | Set the model name's color (256-color index) |
 | **Cold Start Metrics** | Shows last-known metrics when Claude Code starts before receiving new data |
 
 ## Screenshot
@@ -66,10 +67,8 @@ The installer defaults to `~/.claude`, writes a native refresh interval of 5 sec
 |------|---------|-------------|
 | `--config-dir <path>` | `~/.claude` | Claude config directory to install into. Honored by `--uninstall` too. |
 | `--refresh-interval <secs>` | `5` | Re-run the status line every N seconds for live updates. Use `0` or `none` for event-driven updates only. |
-| `--branch-max-len <n>` | `0` | Max branch length at wide terminals (`0` = show the full name). The line truncates toward `--branch-min-len` as the window narrows. |
-| `--branch-min-len <n>` | `5` | Floor the branch is truncated to on narrow terminals. |
 | `--no-stack` | _(stack)_ | Don't wrap segments onto multiple lines when the window is too narrow — keep a single line that may overflow. |
-| `--no-bar-hide` | _(hide)_ | Never hide the 5h progress bar to reclaim width. |
+| `--model-color <0-255>` | `80` | 256-color index for the model name (default cyan). |
 
 ```bash
 # Install into a custom config directory with a 10s refresh
@@ -104,9 +103,7 @@ The installer defaults to `~/.claude`, writes a native refresh interval of 5 sec
 Displays the current working directory name, sourced from `cwd` in Claude Code's stdin JSON.
 
 ### Git Branch
-Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden.
-
-Long branch names are truncated with `…`. By default the full name shows on wide terminals and is shortened only as the window narrows, down to a floor of **5** characters — see [Responsive Layout](#responsive-layout). The bounds are configurable at install time with `setup.sh --branch-max-len <n>` / `--branch-min-len <n>`, passed to the display script via the `CLAUDE_STATUSLINE_BRANCH_MAX_LEN` / `CLAUDE_STATUSLINE_BRANCH_MIN_LEN` environment variables in the `statusLine` command (also overridable at runtime).
+Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden. The branch name is shown in full; on a narrow window the whole line stacks onto multiple rows rather than truncating — see [Responsive Layout](#responsive-layout).
 
 ### Session Tokens
 Comes from `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON. Real-time and accurate.
@@ -121,20 +118,12 @@ Read from `context_window.used_percentage` — how much of the model's context w
 Read from `effort_level` in stdin JSON. Falls back to "medium" if not available.
 
 ### Responsive Layout
-The status line adapts to the terminal width, read from the `COLUMNS` environment variable that Claude Code exports to statusLine commands (Claude Code **v2.1.153+**; on older versions `COLUMNS` is unset and the line renders full-width on a single line). When the assembled line is wider than the window, it degrades in three steps, in order:
-
-1. **Shrink the branch** — truncate the git branch from its max bound down toward its min bound.
-2. **Hide the 5h bar** — drop the `▓░` progress bar, keeping the `5h:NN%` text (matching the `wk:` style).
-3. **Stack** — wrap the `│`-separated segments onto multiple lines, greedily packing as many segments per line as fit.
-
-Each step is applied only as far as needed to fit. Configuration (env vars, also settable via `setup.sh` flags):
+The status line reads the terminal width from the `COLUMNS` environment variable that Claude Code exports to statusLine commands (Claude Code **v2.1.153+**; on older versions `COLUMNS` is unset and everything renders on a single line). When the assembled line is wider than the window, the `│`-separated segments are wrapped onto multiple lines — greedily packing as many segments per line as fit. Each segment renders at full fidelity (the branch is never truncated, the 5h bar is never hidden); only the wrapping responds to width.
 
 | Env var | Default | Effect |
 |---------|---------|--------|
-| `CLAUDE_STATUSLINE_BRANCH_MAX_LEN` | `0` | Branch length cap at wide terminals (`0` = full name). |
-| `CLAUDE_STATUSLINE_BRANCH_MIN_LEN` | `5` | Branch length floor when narrow. |
-| `CLAUDE_STATUSLINE_HIDE_BAR` | `1` | Set `0` to never hide the 5h bar. |
-| `CLAUDE_STATUSLINE_STACK` | `1` | Set `0` to never wrap onto multiple lines. |
+| `CLAUDE_STATUSLINE_STACK` | `1` | Set `0` to never wrap onto multiple lines (single line that may overflow). |
+| `CLAUDE_STATUSLINE_MODEL_COLOR` | `80` | 256-color index for the model name (e.g. `203` for salmon, `114` for green). |
 
 ### Cold Start Metrics
 When Claude Code starts a new session, the status line automatically caches the last received rate limits and effort level to `.last_metrics.json` alongside the installed scripts (e.g. `~/.claude/statusline/.last_metrics.json`, or inside your `--config-dir`). When Claude Code hasn't received new data yet (before the first API response), the display merges the cached values into the output, so you see the previous session's metrics instead of 0%/(inactive). Once the first API response arrives with current rate limit data, that takes precedence and the cache is updated.
@@ -156,6 +145,8 @@ FG_YELLOW='\033[38;5;222m'
 FG_ORANGE='\033[38;5;216m'
 FG_RED='\033[38;5;174m'
 ```
+
+The **model name** color can be changed without editing the file — set `CLAUDE_STATUSLINE_MODEL_COLOR` to a 256-color index (install with `setup.sh --model-color <0-255>`, default `80`).
 
 ### Progress Bar
 

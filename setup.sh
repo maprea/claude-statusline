@@ -8,10 +8,8 @@
 #   ./setup.sh                              # Full install into ~/.claude
 #   ./setup.sh --config-dir <path>          # Install into a custom config dir
 #   ./setup.sh --refresh-interval <seconds> # Set native refresh interval
-#   ./setup.sh --branch-max-len <n>         # Max branch length at wide terminals (0 = full)
-#   ./setup.sh --branch-min-len <n>         # Branch length floor on narrow terminals
 #   ./setup.sh --no-stack                   # Don't wrap segments onto multiple lines
-#   ./setup.sh --no-bar-hide                # Never hide the 5h bar to save width
+#   ./setup.sh --model-color <0-255>        # 256-color index for the model name
 #   ./setup.sh --uninstall                  # Remove everything
 
 set -euo pipefail
@@ -22,13 +20,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # after argument parsing, since --config-dir changes them.
 CONFIG_DIR="${HOME}/.claude"
 REFRESH_INTERVAL=5
-# Responsive layout defaults. BRANCH_MAX_LEN=0 means "show the full branch at wide
-# terminals"; the status line truncates it down to BRANCH_MIN_LEN, then hides the 5h
-# bar, then stacks segments onto new lines as the window narrows (see statusline_display.sh).
-BRANCH_MAX_LEN=0
-BRANCH_MIN_LEN=5
+# When the status line is wider than the terminal, segments stack onto multiple
+# lines. Set STACK=off to force a single line instead. MODEL_COLOR is the 256-color
+# index used for the model name (default 80 = cyan). See statusline_display.sh.
 STACK="on"
-HIDE_BAR="on"
+MODEL_COLOR=80
 INSTALL_DIR=""
 CLAUDE_DIR=""
 SETTINGS_FILE=""
@@ -136,10 +132,8 @@ configure_claude() {
     # statusline.sh to the display script (child processes inherit the environment).
     local cmd="${INSTALL_DIR}/statusline.sh"
     local env_prefix=()
-    [[ "$BRANCH_MAX_LEN" != "0" ]] && env_prefix+=("CLAUDE_STATUSLINE_BRANCH_MAX_LEN=${BRANCH_MAX_LEN}")
-    [[ "$BRANCH_MIN_LEN" != "5" ]] && env_prefix+=("CLAUDE_STATUSLINE_BRANCH_MIN_LEN=${BRANCH_MIN_LEN}")
     [[ "$STACK" == "off" ]] && env_prefix+=("CLAUDE_STATUSLINE_STACK=0")
-    [[ "$HIDE_BAR" == "off" ]] && env_prefix+=("CLAUDE_STATUSLINE_HIDE_BAR=0")
+    [[ "$MODEL_COLOR" != "80" ]] && env_prefix+=("CLAUDE_STATUSLINE_MODEL_COLOR=${MODEL_COLOR}")
     if (( ${#env_prefix[@]} > 0 )); then
         cmd="${env_prefix[*]} ${cmd}"
     fi
@@ -265,15 +259,9 @@ Options:
   --refresh-interval <secs>   Re-run the status line every N seconds for live
                               updates (default: 5). Use 0 or "none" for
                               event-driven updates only.
-  --branch-max-len <n>        Max git branch length at wide terminals (default: 0
-                              = show the full branch). The line truncates toward
-                              --branch-min-len as the window narrows.
-  --branch-min-len <n>        Floor the branch is truncated to on narrow terminals
-                              (default: 5).
   --no-stack                  Don't wrap segments onto multiple lines when the
                               window is too narrow (keep a single line; default: stack).
-  --no-bar-hide               Never hide the 5h progress bar to save width
-                              (default: hide it when space is tight).
+  --model-color <0-255>       256-color index for the model name (default: 80, cyan).
   --uninstall                 Remove all installed files and services
 
 Installation steps:
@@ -317,22 +305,6 @@ main() {
                 REFRESH_INTERVAL="${1#*=}"
                 shift
                 ;;
-            --branch-max-len)
-                BRANCH_MAX_LEN="${2:?--branch-max-len requires a value}"
-                shift 2
-                ;;
-            --branch-max-len=*)
-                BRANCH_MAX_LEN="${1#*=}"
-                shift
-                ;;
-            --branch-min-len)
-                BRANCH_MIN_LEN="${2:?--branch-min-len requires a value}"
-                shift 2
-                ;;
-            --branch-min-len=*)
-                BRANCH_MIN_LEN="${1#*=}"
-                shift
-                ;;
             --stack)
                 STACK="on"
                 shift
@@ -341,12 +313,12 @@ main() {
                 STACK="off"
                 shift
                 ;;
-            --bar-hide)
-                HIDE_BAR="on"
-                shift
+            --model-color)
+                MODEL_COLOR="${2:?--model-color requires a value}"
+                shift 2
                 ;;
-            --no-bar-hide)
-                HIDE_BAR="off"
+            --model-color=*)
+                MODEL_COLOR="${1#*=}"
                 shift
                 ;;
             *)
@@ -364,18 +336,9 @@ main() {
         exit 1
     fi
 
-    # Validate branch lengths: non-negative integers (max 0 = unbounded / full branch).
-    if ! [[ "$BRANCH_MAX_LEN" =~ ^[0-9]+$ ]]; then
-        error "Invalid --branch-max-len: '$BRANCH_MAX_LEN' (expected a non-negative integer)"
-        exit 1
-    fi
-    if ! [[ "$BRANCH_MIN_LEN" =~ ^[0-9]+$ ]]; then
-        error "Invalid --branch-min-len: '$BRANCH_MIN_LEN' (expected a non-negative integer)"
-        exit 1
-    fi
-    # When a finite max is set, the min cannot exceed it.
-    if (( BRANCH_MAX_LEN > 0 && BRANCH_MIN_LEN > BRANCH_MAX_LEN )); then
-        error "--branch-min-len ($BRANCH_MIN_LEN) cannot exceed --branch-max-len ($BRANCH_MAX_LEN)"
+    # Validate model color: a 256-color index (0–255).
+    if ! [[ "$MODEL_COLOR" =~ ^[0-9]+$ ]] || (( MODEL_COLOR > 255 )); then
+        error "Invalid --model-color: '$MODEL_COLOR' (expected an integer 0–255)"
         exit 1
     fi
 
@@ -417,13 +380,8 @@ main() {
     else
         info "Live refresh: disabled (event-driven updates only)"
     fi
-    if [[ "$BRANCH_MAX_LEN" -gt 0 ]]; then
-        info "Git branch: ${BRANCH_MIN_LEN}–${BRANCH_MAX_LEN} chars (responsive)"
-    else
-        info "Git branch: full at wide terminals, down to ${BRANCH_MIN_LEN} chars when narrow"
-    fi
-    info "5h bar: $([[ "$HIDE_BAR" == "on" ]] && echo "hidden when space is tight" || echo "always shown")"
     info "Narrow window: $([[ "$STACK" == "on" ]] && echo "segments stack onto multiple lines" || echo "single line (no stacking)")"
+    info "Model name color: 256-color index ${MODEL_COLOR}"
     echo ""
     info "Restart Claude Code to see the status line"
     echo ""

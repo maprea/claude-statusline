@@ -12,9 +12,9 @@
 # - Weekly quota percentage + time to reset
 # - Context window usage percentage
 # - Effort level (L/M/H/⚡)
-# - Responsive: adapts to $COLUMNS — truncates the branch (max->min), then hides
-#   the 5h bar, then stacks segments onto multiple lines as the window narrows.
-#   Tunable via CLAUDE_STATUSLINE_BRANCH_MAX_LEN / _MIN_LEN / _HIDE_BAR / _STACK.
+# - Responsive: when the line is wider than $COLUMNS, segments stack onto multiple
+#   lines (greedy packing). Disable with CLAUDE_STATUSLINE_STACK=0.
+# - Model name color configurable via CLAUDE_STATUSLINE_MODEL_COLOR (256-color index).
 #
 # Colors: Designed for dark terminals, sober palette
 #
@@ -221,65 +221,6 @@ visible_width() {
     echo "$n"
 }
 
-# Truncate a branch name to `len` display chars, appending "…" (which replaces the
-# last kept char, matching the original behavior). len<=0 or a short-enough name
-# returns the name unchanged.
-truncate_branch() {
-    local name="$1" len="$2"
-    if (( len > 0 && ${#name} > len )); then
-        printf '%s…' "${name:0:len-1}"
-    else
-        printf '%s' "$name"
-    fi
-}
-
-# The three helpers below read the current render's state (model_display, cwd_name,
-# git_branch_full, window_*, the seg_* segments, sep_w) from the calling scope via
-# bash dynamic scoping — they're only ever called from within main()'s fit cascade.
-# Keeping them as functions lets the cascade rebuild the two width-sensitive
-# segments and re-measure cheaply as it shrinks the branch / hides the bar.
-
-# Segment 0: model + project folder + git branch, with the branch truncated to len.
-build_seg0() {
-    local len="$1" out
-    out="${FG_CYAN}${BOLD}[${model_display}]${RST}"
-    out+=" ${FG_GRAY}📁 ${cwd_name}${RST}"
-    if [[ -n "$git_branch_full" ]]; then
-        out+=" ${FG_MAGENTA}⎇ $(truncate_branch "$git_branch_full" "$len")${RST}"
-    fi
-    printf '%s' "$out"
-}
-
-# Segment 2: the 5h window. With show_bar=1 it includes the ▓░ progress bar; with
-# show_bar=0 only the colored "NN%" text remains (matching the wk: segment's style).
-# Either way the time-to-reset suffix is appended.
-build_seg2() {
-    local show_bar="$1" out
-    out="${FG_GRAY}5h:${RST}"
-    if (( show_bar )); then
-        out+=$(render_progress_bar "$window_pct" 8)
-    else
-        local pc
-        pc=$(get_pct_color "$window_pct")
-        out+=$(printf "${pc}%d%%${RST}" "$window_pct")
-    fi
-    if [[ "$window_active" == "true" ]]; then
-        out+=" ${FG_GRAY}(${window_time_str}→${window_abs_str})${RST}"
-    else
-        out+=" ${DIM}(inactive)${RST}"
-    fi
-    printf '%s' "$out"
-}
-
-# Total visible width of the six segments joined by " │ " separators.
-measure_total() {
-    local sum=0 s
-    for s in "$seg0" "$seg_tokens" "$seg2" "$seg_wk" "$seg_ctx" "$seg_effort"; do
-        sum=$(( sum + $(visible_width "$s") ))
-    done
-    echo $(( sum + sep_w * 5 ))
-}
-
 # ============================================================================
 # Main Rendering
 # ============================================================================
@@ -392,11 +333,10 @@ main() {
     # ========================================================================
     # Build segments
     # ========================================================================
-    # Each segment below maps to one "│"-delimited group in the rendered line.
-    # seg0 (branch) and seg2 (5h) are width-sensitive and rebuilt by the fit
-    # cascade further down; the rest are static.
+    # Each segment maps to one "│"-delimited group. They render at full fidelity;
+    # the only responsive behavior is stacking them onto multiple lines (below).
 
-    # Project folder + git branch (cwd extracted above).
+    # 1. Model + project folder + git branch (cwd extracted above).
     # Keep the full cwd path to detect the git branch, then reduce to the folder name.
     local cwd_path="$cwd_name"
     if [[ -z "$cwd_path" || "$cwd_path" == "null" ]]; then
@@ -407,10 +347,22 @@ main() {
     # Detect the git branch for the working directory. A single git call handles
     # subdirs, worktrees, and detached HEAD (returns "HEAD" -> fall back to short
     # SHA). Outside a repo / git missing -> empty -> the branch is omitted.
-    local git_branch_full=""
-    git_branch_full=$(git -C "$cwd_path" rev-parse --abbrev-ref HEAD 2>/dev/null) || true
-    if [[ "$git_branch_full" == "HEAD" ]]; then
-        git_branch_full=$(git -C "$cwd_path" rev-parse --short HEAD 2>/dev/null) || true
+    local git_branch=""
+    git_branch=$(git -C "$cwd_path" rev-parse --abbrev-ref HEAD 2>/dev/null) || true
+    if [[ "$git_branch" == "HEAD" ]]; then
+        git_branch=$(git -C "$cwd_path" rev-parse --short HEAD 2>/dev/null) || true
+    fi
+
+    # Model name color is configurable (256-color index) via CLAUDE_STATUSLINE_MODEL_COLOR;
+    # defaults to 80 (cyan). Guard against a bad value.
+    local model_color_code="${CLAUDE_STATUSLINE_MODEL_COLOR:-80}"
+    [[ "$model_color_code" =~ ^[0-9]+$ ]] && (( model_color_code <= 255 )) || model_color_code=80
+    local fg_model="\033[38;5;${model_color_code}m"
+
+    local seg_model="${fg_model}${BOLD}[${model_display}]${RST}"
+    seg_model+=" ${FG_GRAY}📁 ${cwd_name}${RST}"
+    if [[ -n "$git_branch" ]]; then
+        seg_model+=" ${FG_MAGENTA}⎇ ${git_branch}${RST}"
     fi
 
     # 2. Session tokens (input/output/total)
@@ -420,11 +372,16 @@ main() {
     session_tot_fmt=$(format_tokens "$session_total")
     seg_tokens="${FG_BLUE}↓${session_in_fmt}${RST}${SEP_LIGHT}${FG_PURPLE}↑${session_out_fmt}${RST}${SEP_LIGHT}${FG_WHITE}Σ${session_tot_fmt}${RST}"
 
-    # 3. Window (5h) — time strings precomputed here; the bar/no-bar variants are
-    # assembled by build_seg2() during the cascade.
-    local window_time_str window_abs_str
+    # 3. Window (5h) progress bar + time
+    local window_time_str window_abs_str seg_window
     window_time_str=$(format_time_remaining "$window_remaining")
     window_abs_str=$(format_absolute_time "$window_reset_ts")
+    seg_window="${FG_GRAY}5h:${RST}$(render_progress_bar "$window_pct" 8)"
+    if [[ "$window_active" == "true" ]]; then
+        seg_window+=" ${FG_GRAY}(${window_time_str}→${window_abs_str})${RST}"
+    else
+        seg_window+=" ${DIM}(inactive)${RST}"
+    fi
 
     # 4. Weekly percentage + time
     local weekly_pct_color seg_wk
@@ -454,90 +411,38 @@ main() {
     seg_effort="${effort_color}${effort_short}${RST}"
 
     # ========================================================================
-    # Responsive fit cascade
+    # Layout: single line, or stacked onto multiple lines when too wide
     # ========================================================================
     # COLUMNS is exported by Claude Code (v2.1.153+). When absent/zero we treat the
-    # width as unbounded so the line renders as before (full branch, bar, one line).
+    # width as unbounded so everything renders on one line. When the joined line is
+    # wider than the window, segments are greedily packed onto multiple lines.
+    local segs=("$seg_model" "$seg_tokens" "$seg_window" "$seg_wk" "$seg_ctx" "$seg_effort")
+
     local term_width="${COLUMNS:-0}"
     [[ "$term_width" =~ ^[0-9]+$ ]] || term_width=0
     (( term_width <= 0 )) && term_width=9999
     # Small safety margin: visible_width is exact only in a UTF-8 locale, so wrap a
     # touch early rather than overflow.
-    local MARGIN=2
-    local budget=$(( term_width - MARGIN ))
+    local budget=$(( term_width - 2 ))
 
-    # Branch bounds. MAX is the cap at wide terminals (0 = unbounded, show full);
-    # MIN is the floor the cascade shrinks toward. Configurable via env (see setup.sh).
-    local branch_max_len="${CLAUDE_STATUSLINE_BRANCH_MAX_LEN:-0}"
-    [[ "$branch_max_len" =~ ^[0-9]+$ ]] || branch_max_len=0
-    local branch_min_len="${CLAUDE_STATUSLINE_BRANCH_MIN_LEN:-5}"
-    [[ "$branch_min_len" =~ ^[0-9]+$ ]] || branch_min_len=5
-    (( branch_max_len > 0 && branch_min_len > branch_max_len )) && branch_min_len=$branch_max_len
-
-    # Degradation toggles (default on; set the env var to 0 to disable that step).
-    local allow_hide_bar=1 allow_stack=1
-    [[ "${CLAUDE_STATUSLINE_HIDE_BAR:-1}" == "0" ]] && allow_hide_bar=0
+    # Stacking can be disabled (CLAUDE_STATUSLINE_STACK=0) to force a single line.
+    local allow_stack=1
     [[ "${CLAUDE_STATUSLINE_STACK:-1}" == "0" ]] && allow_stack=0
-
-    # Branch cap: the longest the branch may render — full name when unbounded,
-    # else the configured max. The cascade starts here and shrinks toward min.
-    local branch_cap
-    if (( branch_max_len == 0 )); then
-        branch_cap=${#git_branch_full}
-    else
-        branch_cap=$branch_max_len
-    fi
-    local branch_len=$branch_cap
-    local show_bar=1
 
     # Width of the " │ " separator placed between adjacent segments.
     local sep_w
     sep_w=$(visible_width " ${SEP} ")
 
-    local seg0 seg2 total
-    seg0=$(build_seg0 "$branch_len")
-    seg2=$(build_seg2 "$show_bar")
-    total=$(measure_total)
-
-    # Step 1: shrink the branch toward its minimum.
-    while (( total > budget && branch_len > branch_min_len )); do
-        branch_len=$(( branch_len - 1 ))
-        seg0=$(build_seg0 "$branch_len")
-        total=$(measure_total)
+    # Total width if everything sits on one line.
+    local total=0 s
+    for s in "${segs[@]}"; do
+        total=$(( total + $(visible_width "$s") ))
     done
+    total=$(( total + sep_w * (${#segs[@]} - 1) ))
 
-    # Step 2: hide the 5h progress bar (keep the "5h:NN%" text).
-    if (( total > budget && show_bar && allow_hide_bar )); then
-        show_bar=0
-        seg2=$(build_seg2 "$show_bar")
-        total=$(measure_total)
-    fi
-
-    # Step 3: still too wide -> stack segments onto multiple lines (greedy pack),
-    # otherwise emit the single joined line.
     if (( total > budget && allow_stack )); then
-        # Step 1 shrank the branch to fit a single line; that no longer applies once
-        # we stack. The branch sits on the first line, so re-expand it from the cap
-        # down to the longest that still fits the line budget on its own (floored at
-        # min) — otherwise it would stay needlessly truncated to min.
-        branch_len=$branch_cap
-        seg0=$(build_seg0 "$branch_len")
-        while (( branch_len > branch_min_len && $(visible_width "$seg0") > budget )); do
-            branch_len=$(( branch_len - 1 ))
-            seg0=$(build_seg0 "$branch_len")
-        done
-
-        # Same story for the 5h bar: step 2 may have hidden it to fit one line, but
-        # with stacking it can return whenever the 5h segment fits a line on its own.
-        # The bar is fixed-width, so it's all-or-nothing. Skip when hiding is disabled
-        # (allow_hide_bar==0) — there the bar was never hidden in the first place.
-        if (( allow_hide_bar )); then
-            seg2=$(build_seg2 1)
-            (( $(visible_width "$seg2") > budget )) && seg2=$(build_seg2 0)
-        fi
-
-        local segs=("$seg0" "$seg_tokens" "$seg2" "$seg_wk" "$seg_ctx" "$seg_effort")
-        local line="" line_w=0 s sw
+        # Greedy pack: fill each line with as many segments as fit, then wrap.
+        local line="" line_w=0 sw
         for s in "${segs[@]}"; do
             sw=$(visible_width "$s")
             if [[ -z "$line" ]]; then
@@ -551,7 +456,12 @@ main() {
         done
         [[ -n "$line" ]] && printf '%b\n' "$line"
     else
-        printf '%b\n' "${seg0} ${SEP} ${seg_tokens} ${SEP} ${seg2} ${SEP} ${seg_wk} ${SEP} ${seg_ctx} ${SEP} ${seg_effort}"
+        local out="${segs[0]}"
+        local i
+        for ((i=1; i<${#segs[@]}; i++)); do
+            out+=" ${SEP} ${segs[i]}"
+        done
+        printf '%b\n' "$out"
     fi
 }
 
