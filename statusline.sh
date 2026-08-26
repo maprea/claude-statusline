@@ -24,31 +24,44 @@ main() {
     local stdin_json
     stdin_json=$(cat)
 
-    # Check if stdin has rate_limits data (present after first API response)
-    local has_metrics
-    if echo "$stdin_json" | jq -e '.rate_limits.five_hour' >/dev/null 2>&1; then
-        has_metrics="yes"
-    else
-        has_metrics="no"
+    # Rate-limit blocks are only meaningful until their `resets_at`. Claude Code
+    # keeps handing an idle session the snapshot from its last API response, so a
+    # session that sat unused past a reset would otherwise keep rendering the
+    # percentages of a window that no longer exists (and overwrite the shared
+    # cache with them). Everything below therefore merges stdin with the cache
+    # per block, keeping only blocks that have not reset yet and preferring the
+    # one with the later `resets_at`.
+    local now_ts cached
+    now_ts=$(date +%s)
+    cached='{}'
+    if [[ -f "$CACHE_FILE" ]]; then
+        cached=$(cat "$CACHE_FILE" 2>/dev/null || echo '{}')
     fi
 
-    if [[ "$has_metrics" == "yes" ]]; then
-        # Save current metrics to cache
-        echo "$stdin_json" > "$CACHE_FILE" 2>/dev/null || true
-    elif [[ -f "$CACHE_FILE" ]]; then
-        # No rate_limits yet — merge cached rate_limits/effort into current JSON
-        local cached
-        cached=$(cat "$CACHE_FILE" 2>/dev/null || echo '{}')
-        stdin_json=$(jq -s '
-            .[1] as $cached |
-            .[0] |
-            if (.rate_limits.five_hour == null) then
-                .rate_limits = ($cached.rate_limits // {})
-            else . end |
-            if (.effort_level == null) then
-                .effort_level = ($cached.effort_level // null)
-            else . end
-        ' <(echo "$stdin_json") <(echo "$cached") 2>/dev/null || echo "$stdin_json")
+    # One jq pass emits two compact lines: the merged stdin JSON for the display,
+    # then the trimmed cache document to persist.
+    local merged
+    merged=$(jq -s -c --argjson now "$now_ts" '
+        def fresh: if (type == "object") and ((.resets_at // 0) > $now) then . else null end;
+        def newest(a; b):
+            (a | fresh) as $x | (b | fresh) as $y |
+            if $x == null then $y
+            elif $y == null then $x
+            elif $x.resets_at >= $y.resets_at then $x
+            else $y end;
+        .[0] as $in | .[1] as $cache |
+        ($in.rate_limits // {}) as $ir | ($cache.rate_limits // {}) as $cr |
+        ({ five_hour: newest($ir.five_hour; $cr.five_hour),
+           seven_day: newest($ir.seven_day; $cr.seven_day) }
+         | with_entries(select(.value != null))) as $rl |
+        (($in.effort_level // $cache.effort_level) // null) as $effort |
+        ($in | .rate_limits = $rl | .effort_level = $effort),
+        { rate_limits: $rl, effort_level: $effort }
+    ' <(echo "$stdin_json") <(echo "$cached") 2>/dev/null) || merged=""
+
+    if [[ -n "$merged" ]]; then
+        stdin_json=$(head -n 1 <<<"$merged")
+        tail -n 1 <<<"$merged" > "$CACHE_FILE" 2>/dev/null || true
     fi
 
     if [[ -f "$DISPLAY_SCRIPT" ]]; then

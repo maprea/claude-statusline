@@ -296,23 +296,30 @@ main() {
     local now_ts
     now_ts=$(date +%s)
 
-    # Calculate window time remaining
+    # Calculate window time remaining. A reset timestamp in the past means the
+    # window already rolled over, so the percentage that came with it describes a
+    # window that no longer exists — Claude Code keeps handing an idle session the
+    # snapshot from its last API response. Drop such a block instead of rendering
+    # its stale usage; the new window starts empty.
     local window_remaining=0
-    if [[ -n "$window_reset_ts" && "$window_reset_ts" != "null" ]]; then
+    if [[ "$window_reset_ts" =~ ^[0-9]+$ ]] && (( window_reset_ts > now_ts )); then
         window_remaining=$(( window_reset_ts - now_ts ))
-        (( window_remaining < 0 )) && window_remaining=0
         window_active="true"
     else
+        window_reset_ts=""
+        window_pct=""
         window_active="false"
     fi
 
-    # Calculate weekly time remaining
+    # Same for the weekly window.
     local weekly_remaining=0
     local weekly_active="false"
-    if [[ -n "$weekly_reset_ts" && "$weekly_reset_ts" != "null" ]]; then
+    if [[ "$weekly_reset_ts" =~ ^[0-9]+$ ]] && (( weekly_reset_ts > now_ts )); then
         weekly_remaining=$(( weekly_reset_ts - now_ts ))
-        (( weekly_remaining < 0 )) && weekly_remaining=0
         weekly_active="true"
+    else
+        weekly_reset_ts=""
+        weekly_pct=""
     fi
 
     # Truncate percentages to integer
