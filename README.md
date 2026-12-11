@@ -12,10 +12,10 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 | **Current Model** | Active Claude model (Opus, Sonnet, Haiku) |
 | **Project Folder** | Current working directory name |
 | **Git Branch** | Current branch (⎇), hidden outside a repo |
-| **Session Tokens** | Input (↓), Output (↑), and Total (Σ) for current session |
+| **Tokens** | Tokens in context (↓), last response's output (↑), and their sum (Σ) |
 | **5hr Window** | Progress bar + percentage + time to reset (relative and absolute) |
 | **Weekly Quota** | Percentage + time to reset (relative and absolute) |
-| **Context Window** | Context usage percentage |
+| **Context Window** | Progress toward auto-compaction, and usage of the model's full window |
 | **Effort Level** | Thinking effort (L/M/H/⚡) |
 | **Responsive Layout** | When the line is wider than the terminal, segments stack onto multiple lines |
 | **Configurable Model Color** | Set the model name's color (256-color index) |
@@ -24,7 +24,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 ## Screenshot
 
 ```
-[Opus] 📁 claude-statusline ⎇ main │ ↓0·↑0·Σ0 │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15% │ H
+[Opus] 📁 claude-statusline ⎇ main │ ↓0·↑0·Σ0 │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15%/400k · 6%/1M │ H
 ```
 
 ## Architecture
@@ -105,17 +105,22 @@ Displays the current working directory name, sourced from `cwd` in Claude Code's
 ### Git Branch
 Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden. The branch name is shown in full; on a narrow window the whole line stacks onto multiple rows rather than truncating — see [Responsive Layout](#responsive-layout).
 
-### Session Tokens
-Comes from `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON. Real-time and accurate.
+### Tokens
+Comes from `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON. In current Claude Code these describe the **latest request**, not a running session total: `↓` is the tokens in context (input + cache read + cache write) and `↑` is the output of the last response, so `↓` drops after a compaction.
 
 ### 5-Hour Window & Weekly Quota
 Read from `rate_limits.five_hour` and `rate_limits.seven_day` in Claude Code's stdin JSON. These are server-side percentages that match exactly what the Claude web UI shows. Available after the first API response in a session.
 
 ### Context Window
-Read from `context_window.used_percentage` — how much of the model's context window is in use.
+Shown as `ctx:29%/400k · 11%/1M`:
+
+- **`29%/400k`** (colored) is `context_window.used_percentage`. Since Claude Code 2.1.336 it counts against the **auto-compact window**, not the model's full window. On 1M models that window defaults to 400k (`auto`), and auto-compaction runs at about 92% of it (around 367k tokens). The window size isn't in the status line JSON, so it's worked out from `total_input_tokens / used_percentage` and snapped to the roundest size that fits the integer percentage.
+- **`11%/1M`** (dim) is `total_input_tokens / context_window_size`: usage of the model's full window. It's omitted when the auto-compact window equals the full window.
+
+To change the auto-compact window, use `/autocompact` (e.g. `/autocompact 1M`), the `autoCompactWindow` setting, or `CLAUDE_CODE_AUTO_COMPACT_WINDOW`. Auto-compaction (and idle compaction, ahead of the 1h prompt-cache expiry) can finish instantly when its summary was prepared in the background, so a drop like 90% → 35% with no visible "Compacting" step is normal.
 
 ### Effort Level
-Read from `effort_level` in stdin JSON. Falls back to "medium" if not available.
+Read from `effort.level` in stdin JSON (`effort_level` on older Claude Code versions). Falls back to "medium" if not available.
 
 ### Responsive Layout
 The status line reads the terminal width from the `COLUMNS` environment variable that Claude Code exports to statusLine commands (Claude Code **v2.1.153+**; on older versions `COLUMNS` is unset and everything renders on a single line). When the assembled line is wider than the window, the `│`-separated segments are wrapped onto multiple lines — greedily packing as many segments per line as fit. Each segment renders at full fidelity (the branch is never truncated, the 5h bar is never hidden); only the wrapping responds to width.
@@ -126,7 +131,7 @@ The status line reads the terminal width from the `COLUMNS` environment variable
 | `CLAUDE_STATUSLINE_MODEL_COLOR` | `80` | 256-color index for the model name (e.g. `203` for salmon, `114` for green). |
 
 ### Cold Start Metrics
-When Claude Code starts a new session, the status line automatically caches the last received rate limits and effort level to `.last_metrics.json` alongside the installed scripts (e.g. `~/.claude/statusline/.last_metrics.json`, or inside your `--config-dir`). When Claude Code hasn't received new data yet (before the first API response), the display merges the cached values into the output, so you see the previous session's metrics instead of 0%/(inactive). Once the first API response arrives with current rate limit data, that takes precedence and the cache is updated.
+When Claude Code starts a new session, the status line automatically caches the last received rate limits and effort level to `.last_metrics.json` alongside the installed scripts (e.g. `~/.claude/statusline/.last_metrics.json`, or inside your `--config-dir`). When Claude Code hasn't received new data yet (before the first API response), the display merges the cached values into the output, so you see the previous session's metrics instead of 0%/(inactive). Once the first API response arrives with current rate limit data, that takes precedence and the cache is updated. Writes go to a temporary file renamed into place, so concurrent sessions can't leave a half-written cache; an unreadable cache is ignored and rewritten on the next render.
 
 ### Live Refresh
 By default Claude Code only re-runs the status line on events (new assistant messages, `/compact`, permission changes, etc.). During long idle/tool runs the time-based fields (5h/wk countdowns) would otherwise go stale. The installer sets `refreshInterval` (in **seconds**, default `5`) in the `statusLine` config, which Claude Code re-runs on a timer in addition to event updates. This is the official native mechanism — there is no `persistOnToolUse` setting. Set `--refresh-interval 0` (or `none`) at install time to keep updates event-driven only.

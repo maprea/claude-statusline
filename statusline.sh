@@ -34,8 +34,11 @@ main() {
     local now_ts cached
     now_ts=$(date +%s)
     cached='{}'
+    # An unparseable cache (e.g. torn by an older non-atomic write) is treated as
+    # empty; otherwise the merge below would fail on every render and the cache
+    # would never be rewritten.
     if [[ -f "$CACHE_FILE" ]]; then
-        cached=$(cat "$CACHE_FILE" 2>/dev/null || echo '{}')
+        cached=$(jq -c . "$CACHE_FILE" 2>/dev/null) || cached='{}'
     fi
 
     # One jq pass emits two compact lines: the merged stdin JSON for the display,
@@ -54,14 +57,23 @@ main() {
         ({ five_hour: newest($ir.five_hour; $cr.five_hour),
            seven_day: newest($ir.seven_day; $cr.seven_day) }
          | with_entries(select(.value != null))) as $rl |
-        (($in.effort_level // $cache.effort_level) // null) as $effort |
+        # Current Claude Code sends `effort.level`; older versions sent `effort_level`.
+        ((if ($in.effort | type) == "object" then $in.effort.level else null end)
+            // $in.effort_level // $cache.effort_level // null) as $effort |
         ($in | .rate_limits = $rl | .effort_level = $effort),
         { rate_limits: $rl, effort_level: $effort }
     ' <(echo "$stdin_json") <(echo "$cached") 2>/dev/null) || merged=""
 
     if [[ -n "$merged" ]]; then
         stdin_json=$(head -n 1 <<<"$merged")
-        tail -n 1 <<<"$merged" > "$CACHE_FILE" 2>/dev/null || true
+        # Several sessions render concurrently; write-then-rename so a reader or a
+        # racing writer never sees a half-overwritten file.
+        local tmp="${CACHE_FILE}.$$"
+        if tail -n 1 <<<"$merged" > "$tmp" 2>/dev/null; then
+            mv -f "$tmp" "$CACHE_FILE" 2>/dev/null || rm -f "$tmp"
+        else
+            rm -f "$tmp"
+        fi
     fi
 
     if [[ -f "$DISPLAY_SCRIPT" ]]; then

@@ -7,10 +7,10 @@
 # Features:
 # - Current model
 # - Project folder + git branch
-# - Session tokens (input/output/total)
+# - Tokens: in context / last response output / sum
 # - 5hr window progress bar + percentage + time to reset
 # - Weekly quota percentage + time to reset
-# - Context window usage percentage
+# - Context: progress toward auto-compaction + usage of the full window
 # - Effort level (L/M/H/⚡)
 # - Responsive: when the line is wider than $COLUMNS, segments stack onto multiple
 #   lines (greedy packing). Disable with CLAUDE_STATUSLINE_STACK=0.
@@ -90,6 +90,47 @@ format_tokens() {
     else
         echo "$n"
     fi
+}
+
+# Compact window size: 400000 -> 400k, 1000000 -> 1M, 1500000 -> 1.5M.
+format_window_size() {
+    local n="$1"
+    if (( n >= 1000000 )); then
+        if (( n % 1000000 == 0 )); then
+            printf "%dM" $(( n / 1000000 ))
+        else
+            printf "%d.%dM" $(( n / 1000000 )) $(( (n % 1000000) / 100000 ))
+        fi
+    elif (( n >= 1000 )); then
+        printf "%dk" $(( n / 1000 ))
+    else
+        printf "%d" "$n"
+    fi
+}
+
+# The auto-compact window is not in the status line JSON; recover it from
+# tokens / used_percentage. The percentage is an integer, so the true window lies
+# within tokens*100/(pct±1); pick the full window if it fits there, else the
+# roundest number that does (users and defaults pick round sizes like 400k).
+derive_compact_window() {
+    local tokens="$1" pct="$2" size="$3"
+    local est=$(( tokens * 100 / pct ))
+    local lo=$(( tokens * 100 / (pct + 1) ))
+    local hi=$size
+    (( pct > 1 )) && hi=$(( tokens * 100 / (pct - 1) ))
+    if (( size >= lo && size <= hi )); then
+        echo "$size"; return
+    fi
+    local step m
+    for step in 100000 50000 10000 1000; do
+        m=$(( (est + step / 2) / step * step ))
+        if (( m >= lo && m <= hi && m > 0 )); then
+            (( m > size )) && m=$size
+            echo "$m"; return
+        fi
+    done
+    (( est > size )) && est=$size
+    echo "$est"
 }
 
 # Get color based on percentage (for thresholds)
@@ -241,9 +282,9 @@ main() {
     # collapsing consecutive delimiters. Empty/missing values come back as empty
     # strings and are normalized below; the trailing "x" sentinel guards against
     # `read` dropping a trailing empty field.
-    local model_id model_name session_input session_output context_pct
+    local model_id model_name session_input session_output context_pct context_size
     local window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name
-    IFS=$'\x1f' read -r model_id model_name session_input session_output context_pct \
+    IFS=$'\x1f' read -r model_id model_name session_input session_output context_pct context_size \
         window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name _ < <(
         echo "$stdin_json" | jq -r '
             [
@@ -252,11 +293,12 @@ main() {
                 (.context_window.total_input_tokens // 0),
                 (.context_window.total_output_tokens // 0),
                 (.context_window.used_percentage // 0),
+                (.context_window.context_window_size // ""),
                 (.rate_limits.five_hour.used_percentage // ""),
                 (.rate_limits.five_hour.resets_at // ""),
                 (.rate_limits.seven_day.used_percentage // ""),
                 (.rate_limits.seven_day.resets_at // ""),
-                (.effort_level // ""),
+                (.effort_level // (if (.effort | type) == "object" then .effort.level else null end) // ""),
                 (.cwd // ""),
                 "x"
             ] | map(tostring) | join("\u001f")
@@ -277,7 +319,7 @@ main() {
         esac
     fi
 
-    # Session tokens — normalize empties to 0
+    # Token counts (context size / last output) — normalize empties to 0
     local session_total
     [[ -z "$session_input" || "$session_input" == "null" ]] && session_input=0
     [[ -z "$session_output" || "$session_output" == "null" ]] && session_output=0
@@ -372,7 +414,7 @@ main() {
         seg_model+=" ${FG_MAGENTA}⎇ ${git_branch}${RST}"
     fi
 
-    # 2. Session tokens (input/output/total)
+    # 2. Tokens (in context / last output / sum)
     local session_in_fmt session_out_fmt session_tot_fmt seg_tokens
     session_in_fmt=$(format_tokens "$session_input")
     session_out_fmt=$(format_tokens "$session_output")
@@ -405,6 +447,18 @@ main() {
     local ctx_color seg_ctx
     ctx_color=$(get_pct_color "$context_pct_int")
     seg_ctx="${FG_GRAY}ctx:${RST}${ctx_color}${context_pct_int}%${RST}"
+    # Since Claude Code 2.1.336 used_percentage counts against the auto-compact
+    # window (e.g. 400k on 1M models), not context_window_size. Show that window,
+    # then usage of the model's full window: ctx:29%/400k · 11%/1M.
+    if [[ "$context_size" =~ ^[0-9]+$ ]] && (( context_size > 0 && session_input > 0 && context_pct_int > 0 )); then
+        local compact_window full_pct
+        compact_window=$(derive_compact_window "$session_input" "$context_pct_int" "$context_size")
+        seg_ctx+="${ctx_color}/$(format_window_size "$compact_window")${RST}"
+        if (( compact_window < context_size )); then
+            full_pct=$(( session_input * 100 / context_size ))
+            seg_ctx+=" ${FG_GRAY}· ${full_pct}%/$(format_window_size "$context_size")${RST}"
+        fi
+    fi
 
     # 6. Effort level
     local effort_short effort_color seg_effort

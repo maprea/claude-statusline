@@ -104,6 +104,44 @@ check "5h window comes from the cache" "$out" "5h:░░░░░░░░   2%"
 check "weekly comes from the cache" "$out" "wk:24%"
 check "effort level comes from the cache" "$out" "H"
 
+# ctx payload: tokens in context, used_percentage (vs the auto-compact window)
+# and the model's full context_window_size.
+ctx_payload() {
+    jq -n -c --argjson t "$1" --argjson p "$2" --argjson s "$3" '
+        { model: { display_name: "Opus" },
+          context_window: { total_input_tokens: $t, used_percentage: $p, context_window_size: $s } }'
+}
+
+echo "Context segment shows compaction progress and full-window usage:"
+set_cache ""
+out=$(render "$(ctx_payload 116795 29 1000000)")
+check "auto-compact window is derived and shown with full-window usage" "$out" "ctx:29%/400k · 11%/1M"
+out=$(render "$(ctx_payload 366443 92 1000000)")
+check "near compaction" "$out" "ctx:92%/400k · 36%/1M"
+out=$(render "$(ctx_payload 75275 19 1000000)")
+check "low usage still snaps to the right window" "$out" "ctx:19%/400k · 7%/1M"
+out=$(render "$(ctx_payload 300000 30 1000000)")
+check "auto-compact window equal to the full window shows once" "$out" "ctx:30%/1M "
+out=$(render "$(ctx_payload 150000 75 200000)")
+check "200k model without a separate compact window" "$out" "ctx:75%/200k "
+out=$(render "$(ctx_payload 0 0 1000000)")
+check "no usage yet shows the bare percentage" "$out" "ctx:0% "
+out=$(render '{"model":{"display_name":"Opus"},"context_window":{"used_percentage":12}}')
+check "missing token counts show the bare percentage" "$out" "ctx:12% "
+
+echo "Effort level is read from effort.level:"
+set_cache ""
+out=$(render '{"model":{"display_name":"Opus"},"effort":{"level":"high"}}')
+check "effort.level high renders H" "$out" "│ H"
+check "effort.level is cached" "$(cat "${WORK_DIR}/.last_metrics.json")" '"effort_level":"high"'
+
+echo "A corrupted cache (e.g. torn concurrent write) is ignored and repaired:"
+printf '%s\n%s\n' '{"rate_limits":{},"effort_level":null}' 'centage":34,"resets_at":1}},"effort_level":null}' \
+    > "${WORK_DIR}/.last_metrics.json"
+out=$(render "$(payload 40 18000 30 400000)")
+check "stdin rate limits still render" "$out" "5h:▓▓▓░░░░░  40%"
+check "cache is rewritten as valid JSON" "$(jq -c . "${WORK_DIR}/.last_metrics.json" 2>&1)" '"used_percentage":40'
+
 echo "Degenerate input does not break the render:"
 set_cache ""
 out=$(render '{}')
