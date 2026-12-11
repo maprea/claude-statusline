@@ -7,11 +7,11 @@
 # Features:
 # - Current model
 # - Project folder + git branch
-# - Tokens: in context / last response output / sum
 # - 5hr window progress bar + percentage + time to reset
 # - Weekly quota percentage + time to reset
 # - Context: progress toward auto-compaction + usage of the full window
 # - Effort level (L/M/H/⚡)
+# - Session cost (cost.total_cost_usd)
 # - Responsive: when the line is wider than $COLUMNS, segments stack onto multiple
 #   lines (greedy packing). Disable with CLAUDE_STATUSLINE_STACK=0.
 # - Model name color configurable via CLAUDE_STATUSLINE_MODEL_COLOR (256-color index).
@@ -52,7 +52,6 @@ FG_GREEN='\033[38;5;114m'
 FG_YELLOW='\033[38;5;222m'
 FG_ORANGE='\033[38;5;216m'
 FG_RED='\033[38;5;174m'
-FG_PURPLE='\033[38;5;183m'
 FG_MAGENTA='\033[38;5;176m'
 
 # Background for progress bar
@@ -63,7 +62,6 @@ BG_RED='\033[48;5;52m'
 
 # Separators
 SEP="${FG_GRAY}│${RST}"
-SEP_LIGHT="${DIM}·${RST}"
 
 # ============================================================================
 # Helper Functions
@@ -72,24 +70,6 @@ SEP_LIGHT="${DIM}·${RST}"
 # Read JSON from stdin (Claude Code's input)
 read_stdin_json() {
     cat
-}
-
-# Format number with K/M suffix (pure bash integer math, one decimal place —
-# no external `bc`/`awk` dependency). Truncates like the previous bc version.
-format_tokens() {
-    local n="$1"
-    if [[ -z "$n" || "$n" == "null" ]]; then
-        echo "0"
-        return
-    fi
-
-    if (( n >= 1000000 )); then
-        printf "%d.%dM" $(( n / 1000000 )) $(( (n % 1000000) / 100000 ))
-    elif (( n >= 1000 )); then
-        printf "%d.%dK" $(( n / 1000 )) $(( (n % 1000) / 100 ))
-    else
-        echo "$n"
-    fi
 }
 
 # Compact window size: 400000 -> 400k, 1000000 -> 1M, 1500000 -> 1.5M.
@@ -282,16 +262,17 @@ main() {
     # collapsing consecutive delimiters. Empty/missing values come back as empty
     # strings and are normalized below; the trailing "x" sentinel guards against
     # `read` dropping a trailing empty field.
-    local model_id model_name session_input session_output context_pct context_size
+    local model_id model_name ctx_tokens cost_cents context_pct context_size
     local window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name
-    IFS=$'\x1f' read -r model_id model_name session_input session_output context_pct context_size \
+    IFS=$'\x1f' read -r model_id model_name ctx_tokens cost_cents context_pct context_size \
         window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name _ < <(
         echo "$stdin_json" | jq -r '
             [
                 (.model.id // "unknown"),
                 (.model.display_name // ""),
                 (.context_window.total_input_tokens // 0),
-                (.context_window.total_output_tokens // 0),
+                # Cents as an integer: bash printf %f breaks in comma-decimal locales.
+                (.cost.total_cost_usd | if type == "number" then (. * 100 | round) else "" end),
                 (.context_window.used_percentage // 0),
                 (.context_window.context_window_size // ""),
                 (.rate_limits.five_hour.used_percentage // ""),
@@ -319,11 +300,8 @@ main() {
         esac
     fi
 
-    # Token counts (context size / last output) — normalize empties to 0
-    local session_total
-    [[ -z "$session_input" || "$session_input" == "null" ]] && session_input=0
-    [[ -z "$session_output" || "$session_output" == "null" ]] && session_output=0
-    session_total=$(( session_input + session_output ))
+    # Tokens in context (for the ctx segment) — normalize empties to 0
+    [[ "$ctx_tokens" =~ ^[0-9]+$ ]] || ctx_tokens=0
 
     # Context window usage
     [[ -z "$context_pct" || "$context_pct" == "null" ]] && context_pct=0
@@ -414,14 +392,7 @@ main() {
         seg_model+=" ${FG_MAGENTA}⎇ ${git_branch}${RST}"
     fi
 
-    # 2. Tokens (in context / last output / sum)
-    local session_in_fmt session_out_fmt session_tot_fmt seg_tokens
-    session_in_fmt=$(format_tokens "$session_input")
-    session_out_fmt=$(format_tokens "$session_output")
-    session_tot_fmt=$(format_tokens "$session_total")
-    seg_tokens="${FG_BLUE}↓${session_in_fmt}${RST}${SEP_LIGHT}${FG_PURPLE}↑${session_out_fmt}${RST}${SEP_LIGHT}${FG_WHITE}Σ${session_tot_fmt}${RST}"
-
-    # 3. Window (5h) progress bar + time
+    # 2. Window (5h) progress bar + time
     local window_time_str window_abs_str seg_window
     window_time_str=$(format_time_remaining "$window_remaining")
     window_abs_str=$(format_absolute_time "$window_reset_ts")
@@ -432,7 +403,7 @@ main() {
         seg_window+=" ${DIM}(inactive)${RST}"
     fi
 
-    # 4. Weekly percentage + time
+    # 3. Weekly percentage + time
     local weekly_pct_color seg_wk
     weekly_pct_color=$(get_pct_color "$weekly_pct")
     seg_wk="${FG_GRAY}wk:${RST}${weekly_pct_color}${weekly_pct}%${RST}"
@@ -443,24 +414,24 @@ main() {
         seg_wk+=" ${FG_GRAY}(${weekly_time_str}→${weekly_abs_str})${RST}"
     fi
 
-    # 5. Context window usage
+    # 4. Context window usage
     local ctx_color seg_ctx
     ctx_color=$(get_pct_color "$context_pct_int")
     seg_ctx="${FG_GRAY}ctx:${RST}${ctx_color}${context_pct_int}%${RST}"
     # Since Claude Code 2.1.336 used_percentage counts against the auto-compact
     # window (e.g. 400k on 1M models), not context_window_size. Show that window,
     # then usage of the model's full window: ctx:29%/400k · 11%/1M.
-    if [[ "$context_size" =~ ^[0-9]+$ ]] && (( context_size > 0 && session_input > 0 && context_pct_int > 0 )); then
+    if [[ "$context_size" =~ ^[0-9]+$ ]] && (( context_size > 0 && ctx_tokens > 0 && context_pct_int > 0 )); then
         local compact_window full_pct
-        compact_window=$(derive_compact_window "$session_input" "$context_pct_int" "$context_size")
+        compact_window=$(derive_compact_window "$ctx_tokens" "$context_pct_int" "$context_size")
         seg_ctx+="${ctx_color}/$(format_window_size "$compact_window")${RST}"
         if (( compact_window < context_size )); then
-            full_pct=$(( session_input * 100 / context_size ))
+            full_pct=$(( ctx_tokens * 100 / context_size ))
             seg_ctx+=" ${FG_GRAY}· ${full_pct}%/$(format_window_size "$context_size")${RST}"
         fi
     fi
 
-    # 6. Effort level
+    # 5. Effort level
     local effort_short effort_color seg_effort
     case "$effort_level" in
         "low")    effort_short="L";  effort_color="$FG_GRAY" ;;
@@ -471,13 +442,20 @@ main() {
     esac
     seg_effort="${effort_color}${effort_short}${RST}"
 
+    # 6. Session cost (cumulative for the session, from Claude Code)
+    local seg_cost=""
+    if [[ "$cost_cents" =~ ^[0-9]+$ ]]; then
+        seg_cost="${FG_GRAY}\$$(( cost_cents / 100 )).$(printf '%02d' $(( cost_cents % 100 )))${RST}"
+    fi
+
     # ========================================================================
     # Layout: single line, or stacked onto multiple lines when too wide
     # ========================================================================
     # COLUMNS is exported by Claude Code (v2.1.153+). When absent/zero we treat the
     # width as unbounded so everything renders on one line. When the joined line is
     # wider than the window, segments are greedily packed onto multiple lines.
-    local segs=("$seg_model" "$seg_tokens" "$seg_window" "$seg_wk" "$seg_ctx" "$seg_effort")
+    local segs=("$seg_model" "$seg_window" "$seg_wk" "$seg_ctx" "$seg_effort")
+    [[ -n "$seg_cost" ]] && segs+=("$seg_cost")
 
     local term_width="${COLUMNS:-0}"
     [[ "$term_width" =~ ^[0-9]+$ ]] || term_width=0

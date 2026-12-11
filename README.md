@@ -12,11 +12,11 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 | **Current Model** | Active Claude model (Opus, Sonnet, Haiku) |
 | **Project Folder** | Current working directory name |
 | **Git Branch** | Current branch (⎇), hidden outside a repo |
-| **Tokens** | Tokens in context (↓), last response's output (↑), and their sum (Σ) |
 | **5hr Window** | Progress bar + percentage + time to reset (relative and absolute) |
 | **Weekly Quota** | Percentage + time to reset (relative and absolute) |
 | **Context Window** | Progress toward auto-compaction, and usage of the model's full window |
 | **Effort Level** | Thinking effort (L/M/H/⚡) |
+| **Session Cost** | Cumulative cost of the session in USD |
 | **Responsive Layout** | When the line is wider than the terminal, segments stack onto multiple lines |
 | **Configurable Model Color** | Set the model name's color (256-color index) |
 | **Cold Start Metrics** | Shows last-known metrics when Claude Code starts before receiving new data |
@@ -24,7 +24,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 ## Screenshot
 
 ```
-[Opus] 📁 claude-statusline ⎇ main │ ↓0·↑0·Σ0 │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15%/400k · 6%/1M │ H
+[Opus] 📁 claude-statusline ⎇ main │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15%/400k · 6%/1M │ H │ $1.72
 ```
 
 ## Architecture
@@ -105,9 +105,6 @@ Displays the current working directory name, sourced from `cwd` in Claude Code's
 ### Git Branch
 Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden. The branch name is shown in full; on a narrow window the whole line stacks onto multiple rows rather than truncating — see [Responsive Layout](#responsive-layout).
 
-### Tokens
-Comes from `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON. In current Claude Code these describe the **latest request**, not a running session total: `↓` is the tokens in context (input + cache read + cache write) and `↑` is the output of the last response, so `↓` drops after a compaction.
-
 ### 5-Hour Window & Weekly Quota
 Read from `rate_limits.five_hour` and `rate_limits.seven_day` in Claude Code's stdin JSON. These are server-side percentages that match exactly what the Claude web UI shows. Available after the first API response in a session.
 
@@ -121,6 +118,9 @@ To change the auto-compact window, use `/autocompact` (e.g. `/autocompact 1M`), 
 
 ### Effort Level
 Read from `effort.level` in stdin JSON (`effort_level` on older Claude Code versions). Falls back to "medium" if not available.
+
+### Session Cost
+Read from `cost.total_cost_usd` in stdin JSON: Claude Code's running cost for the whole session, shown last as `$1.72`. Hidden when Claude Code doesn't send it.
 
 ### Responsive Layout
 The status line reads the terminal width from the `COLUMNS` environment variable that Claude Code exports to statusLine commands (Claude Code **v2.1.153+**; on older versions `COLUMNS` is unset and everything renders on a single line). When the assembled line is wider than the window, the `│`-separated segments are wrapped onto multiple lines — greedily packing as many segments per line as fit. Each segment renders at full fidelity (the branch is never truncated, the 5h bar is never hidden); only the wrapping responds to width.
