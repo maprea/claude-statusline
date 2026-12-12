@@ -142,11 +142,12 @@ out=$(render "$(payload 40 18000 30 400000)")
 check "stdin rate limits still render" "$out" "5h:▓▓▓░░░░░  40%"
 check "cache is rewritten as valid JSON" "$(jq -c . "${WORK_DIR}/.last_metrics.json" 2>&1)" '"used_percentage":40'
 
-echo "Session cost is the last segment; per-request token counts are gone:"
+echo "Last message tokens follow the model; session cost is the last segment:"
 set_cache ""
 out=$(render '{"model":{"display_name":"Opus"},"effort":{"level":"high"},"cost":{"total_cost_usd":49.0757232},"context_window":{"total_input_tokens":353663,"total_output_tokens":71}}')
 check "cost rounds to cents after the effort level" "$out" "│ H │ \$49.08"
-check "token segment is not shown" "$( [[ "$out" == *"↓"* || "$out" == *"Σ"* ]] && echo shown || echo absent)" "absent"
+check "last message input and output follow the model" "$out" "│ ↓353.6K·↑71 │ 5h:"
+check "no total (Σ) is shown" "$( [[ "$out" == *"Σ"* ]] && echo shown || echo absent)" "absent"
 out=$(render '{"model":{"display_name":"Opus"},"effort":{"level":"high"},"cost":{"total_cost_usd":0.004}}')
 check "sub-cent cost" "$out" "│ H │ \$0.00"
 out=$(LC_ALL=en_DK.utf8 render '{"model":{"display_name":"Opus"},"effort":{"level":"high"},"cost":{"total_cost_usd":1.7227458}}')

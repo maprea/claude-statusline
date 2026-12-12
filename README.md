@@ -12,6 +12,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 | **Current Model** | Active Claude model (Opus, Sonnet, Haiku) |
 | **Project Folder** | Current working directory name |
 | **Git Branch** | Current branch (⎇), hidden outside a repo |
+| **Last Message Tokens** | Input (↓) and output (↑) of the latest request |
 | **5hr Window** | Progress bar + percentage + time to reset (relative and absolute) |
 | **Weekly Quota** | Percentage + time to reset (relative and absolute) |
 | **Context Window** | Progress toward auto-compaction, and usage of the model's full window |
@@ -24,7 +25,7 @@ A sober status bar for Claude Code that displays real-time usage metrics using s
 ## Screenshot
 
 ```
-[Opus] 📁 claude-statusline ⎇ main │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15%/400k · 6%/1M │ H │ $1.72
+[Opus] 📁 claude-statusline ⎇ main │ ↓62.3K·↑1.2K │ 5h:▓▓░░░░░░  30% (3h29m→04:33) │ wk:43% (4d3h→05:00) │ ctx:15%/400k · 6%/1M │ H │ $1.72
 ```
 
 ## Architecture
@@ -104,6 +105,9 @@ Displays the current working directory name, sourced from `cwd` in Claude Code's
 
 ### Git Branch
 Shows the current branch (prefixed with `⎇`) next to the folder name, detected with a single `git rev-parse` against the working directory. This handles subdirectories and worktrees; on a detached HEAD it shows the short commit SHA instead. Outside a git repository (or if `git` is unavailable) the segment is simply hidden. The branch name is shown in full; on a narrow window the whole line stacks onto multiple rows rather than truncating — see [Responsive Layout](#responsive-layout).
+
+### Last Message Tokens
+From `context_window.total_input_tokens` and `total_output_tokens` in Claude Code's stdin JSON, which describe the **latest request**: `↓` is its input (fresh input + cache reads + cache writes, i.e. everything in context) and `↑` is the output of the last response. `↓` drops after a compaction. For the whole session, see [Session Cost](#session-cost).
 
 ### 5-Hour Window & Weekly Quota
 Read from `rate_limits.five_hour` and `rate_limits.seven_day` in Claude Code's stdin JSON. These are server-side percentages that match exactly what the Claude web UI shows. Available after the first API response in a session.

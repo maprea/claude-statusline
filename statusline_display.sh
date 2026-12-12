@@ -7,6 +7,7 @@
 # Features:
 # - Current model
 # - Project folder + git branch
+# - Last message tokens (input/output)
 # - 5hr window progress bar + percentage + time to reset
 # - Weekly quota percentage + time to reset
 # - Context: progress toward auto-compaction + usage of the full window
@@ -52,6 +53,7 @@ FG_GREEN='\033[38;5;114m'
 FG_YELLOW='\033[38;5;222m'
 FG_ORANGE='\033[38;5;216m'
 FG_RED='\033[38;5;174m'
+FG_PURPLE='\033[38;5;183m'
 FG_MAGENTA='\033[38;5;176m'
 
 # Background for progress bar
@@ -62,6 +64,7 @@ BG_RED='\033[48;5;52m'
 
 # Separators
 SEP="${FG_GRAY}│${RST}"
+SEP_LIGHT="${DIM}·${RST}"
 
 # ============================================================================
 # Helper Functions
@@ -70,6 +73,19 @@ SEP="${FG_GRAY}│${RST}"
 # Read JSON from stdin (Claude Code's input)
 read_stdin_json() {
     cat
+}
+
+# Format number with K/M suffix (pure bash integer math, one decimal place —
+# no external `bc`/`awk` dependency). Truncates like the previous bc version.
+format_tokens() {
+    local n="$1"
+    if (( n >= 1000000 )); then
+        printf "%d.%dM" $(( n / 1000000 )) $(( (n % 1000000) / 100000 ))
+    elif (( n >= 1000 )); then
+        printf "%d.%dK" $(( n / 1000 )) $(( (n % 1000) / 100 ))
+    else
+        echo "$n"
+    fi
 }
 
 # Compact window size: 400000 -> 400k, 1000000 -> 1M, 1500000 -> 1.5M.
@@ -262,15 +278,16 @@ main() {
     # collapsing consecutive delimiters. Empty/missing values come back as empty
     # strings and are normalized below; the trailing "x" sentinel guards against
     # `read` dropping a trailing empty field.
-    local model_id model_name ctx_tokens cost_cents context_pct context_size
+    local model_id model_name ctx_tokens out_tokens cost_cents context_pct context_size
     local window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name
-    IFS=$'\x1f' read -r model_id model_name ctx_tokens cost_cents context_pct context_size \
+    IFS=$'\x1f' read -r model_id model_name ctx_tokens out_tokens cost_cents context_pct context_size \
         window_pct window_reset_ts weekly_pct weekly_reset_ts effort_level cwd_name _ < <(
         echo "$stdin_json" | jq -r '
             [
                 (.model.id // "unknown"),
                 (.model.display_name // ""),
                 (.context_window.total_input_tokens // 0),
+                (.context_window.total_output_tokens // 0),
                 # Cents as an integer: bash printf %f breaks in comma-decimal locales.
                 (.cost.total_cost_usd | if type == "number" then (. * 100 | round) else "" end),
                 (.context_window.used_percentage // 0),
@@ -300,8 +317,9 @@ main() {
         esac
     fi
 
-    # Tokens in context (for the ctx segment) — normalize empties to 0
+    # Last request's tokens: input (= tokens in context) and output — normalize to 0
     [[ "$ctx_tokens" =~ ^[0-9]+$ ]] || ctx_tokens=0
+    [[ "$out_tokens" =~ ^[0-9]+$ ]] || out_tokens=0
 
     # Context window usage
     [[ -z "$context_pct" || "$context_pct" == "null" ]] && context_pct=0
@@ -392,7 +410,11 @@ main() {
         seg_model+=" ${FG_MAGENTA}⎇ ${git_branch}${RST}"
     fi
 
-    # 2. Window (5h) progress bar + time
+    # 2. Last message tokens: input (context incl. cache) / output
+    local seg_tokens
+    seg_tokens="${FG_BLUE}↓$(format_tokens "$ctx_tokens")${RST}${SEP_LIGHT}${FG_PURPLE}↑$(format_tokens "$out_tokens")${RST}"
+
+    # 3. Window (5h) progress bar + time
     local window_time_str window_abs_str seg_window
     window_time_str=$(format_time_remaining "$window_remaining")
     window_abs_str=$(format_absolute_time "$window_reset_ts")
@@ -403,7 +425,7 @@ main() {
         seg_window+=" ${DIM}(inactive)${RST}"
     fi
 
-    # 3. Weekly percentage + time
+    # 4. Weekly percentage + time
     local weekly_pct_color seg_wk
     weekly_pct_color=$(get_pct_color "$weekly_pct")
     seg_wk="${FG_GRAY}wk:${RST}${weekly_pct_color}${weekly_pct}%${RST}"
@@ -414,7 +436,7 @@ main() {
         seg_wk+=" ${FG_GRAY}(${weekly_time_str}→${weekly_abs_str})${RST}"
     fi
 
-    # 4. Context window usage
+    # 5. Context window usage
     local ctx_color seg_ctx
     ctx_color=$(get_pct_color "$context_pct_int")
     seg_ctx="${FG_GRAY}ctx:${RST}${ctx_color}${context_pct_int}%${RST}"
@@ -431,7 +453,7 @@ main() {
         fi
     fi
 
-    # 5. Effort level
+    # 6. Effort level
     local effort_short effort_color seg_effort
     case "$effort_level" in
         "low")    effort_short="L";  effort_color="$FG_GRAY" ;;
@@ -442,7 +464,7 @@ main() {
     esac
     seg_effort="${effort_color}${effort_short}${RST}"
 
-    # 6. Session cost (cumulative for the session, from Claude Code)
+    # 7. Session cost (cumulative for the session, from Claude Code)
     local seg_cost=""
     if [[ "$cost_cents" =~ ^[0-9]+$ ]]; then
         seg_cost="${FG_GRAY}\$$(( cost_cents / 100 )).$(printf '%02d' $(( cost_cents % 100 )))${RST}"
@@ -454,7 +476,7 @@ main() {
     # COLUMNS is exported by Claude Code (v2.1.153+). When absent/zero we treat the
     # width as unbounded so everything renders on one line. When the joined line is
     # wider than the window, segments are greedily packed onto multiple lines.
-    local segs=("$seg_model" "$seg_window" "$seg_wk" "$seg_ctx" "$seg_effort")
+    local segs=("$seg_model" "$seg_tokens" "$seg_window" "$seg_wk" "$seg_ctx" "$seg_effort")
     [[ -n "$seg_cost" ]] && segs+=("$seg_cost")
 
     local term_width="${COLUMNS:-0}"
